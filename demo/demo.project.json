@@ -1,0 +1,1 @@
+{"name":"BloxTraceDemo","tree":{"$className":"DataModel","Workspace":{"$className":"Workspace","Demo":{"$className":"Folder","Rain":{"$className":"Sound","$properties":{"SoundId":"rbxassetid://390457804"}},"Sprint":{"$className":"Animation","$properties":{"AnimationId":"rbxassetid://12345678"}}}},"ServerStorage":{"$className":"ServerStorage","Example":{"$path":"example.luau"}}}}
