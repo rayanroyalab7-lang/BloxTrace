@@ -1,0 +1,41 @@
+<roblox version="4">
+  <Item class="ServerStorage" referent="0">
+    <Properties>
+      <string name="Name">ServerStorage</string>
+    </Properties>
+    <Item class="ModuleScript" referent="1">
+      <Properties>
+        <string name="Name">Example</string>
+        <string name="Source"><![CDATA[return { rain = "rbxassetid://390457804" }
+]]></string>
+      </Properties>
+    </Item>
+  </Item>
+  <Item class="Workspace" referent="2">
+    <Properties>
+      <string name="Name">Workspace</string>
+      <bool name="NeedsPivotMigration">false</bool>
+    </Properties>
+    <Item class="Folder" referent="3">
+      <Properties>
+        <string name="Name">Demo</string>
+      </Properties>
+      <Item class="Sound" referent="4">
+        <Properties>
+          <string name="Name">Rain</string>
+          <Content name="AudioContent">
+            <uri>rbxassetid://390457804</uri>
+          </Content>
+        </Properties>
+      </Item>
+      <Item class="Animation" referent="5">
+        <Properties>
+          <string name="Name">Sprint</string>
+          <Content name="AnimationContent">
+            <uri>rbxassetid://12345678</uri>
+          </Content>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+</roblox>

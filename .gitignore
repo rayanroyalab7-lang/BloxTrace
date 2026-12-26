@@ -1,0 +1,5 @@
+*.rbxm
+*.rbxmx
+*.rbxlx
+*.lock
+tests/runner.server.luau

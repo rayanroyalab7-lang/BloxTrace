@@ -1,0 +1,642 @@
+<roblox version="4">
+  <Item class="Script" referent="0">
+    <Properties>
+      <string name="Name">BloxTrace</string>
+      <token name="RunContext">0</token>
+      <string name="Source"><![CDATA[if not plugin then return end
+local Core = require(script.Core)
+local Scan = require(script.Scan)
+local U = require(script.UI)
+local at, label, action = U.place, U.label, U.action
+local history = game:GetService("ChangeHistoryService")
+local run = game:GetService("RunService")
+local toolbar = plugin:CreateToolbar("BloxTrace")
+local button = toolbar:CreateButton("BloxTraceToggle","BloxTrace • Asset diagnostics","","BloxTrace")
+button.ClickableWhenViewportHidden = true
+local info = DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float,false,false,440,530,360,485)
+local widget = plugin:CreateDockWidgetPluginGuiAsync("BloxTraceDock_v11",info)
+widget.Title = "BloxTrace"
+widget.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+-- Studio may ignore the declared minimum when stacking docks.
+local viewport = at(U.make(widget,"ScrollingFrame",{
+    BackgroundColor3=U.bg, BorderSizePixel=0, ScrollBarThickness=6,
+    ScrollBarImageColor3=U.accent, ScrollingDirection=Enum.ScrollingDirection.XY,
+    CanvasSize=UDim2.fromOffset(360,485),
+}),0,0,0,0,0,0,1,1)
+local root = U.frame(viewport,U.bg)
+local function resize()
+    local size = viewport.AbsoluteSize
+    local width = math.max(360,size.X - (size.Y < 485 and 7 or 0))
+    local height = math.max(485,size.Y - (size.X < 360 and 7 or 0))
+    root.Size = UDim2.fromOffset(width,height)
+    viewport.CanvasSize = root.Size
+end
+viewport:GetPropertyChangedSignal("AbsoluteSize"):Connect(resize)
+resize()
+local fr = plugin:GetSetting("fr")
+if fr == nil then fr = true end
+local function T(a,b) if fr then return a else return b end end
+
+local data = {rows={},total=0,skipped=0,scripts=0,linked=0,unknown=0}
+local mode, page, perPage = 1,1,35
+local query, pasted, useHistory = "","",true
+local status, busy, generation, scanned = "",false,0,false
+local scan, home, details, logs, report, render
+local list, stats, counter, feedback, scanButton, filterButton
+local function reasons()
+    return {
+        load=T("Échec du chargement","Load failed"),
+        access=T("Accès à vérifier","Check access"),
+        missing=T("Introuvable","Not found"),
+        archived=T("Archivé","Archived"),
+        reference=T("Référence","Reference"),
+    }
+end
+local function hint(row)
+    if not row.object then
+        return T("Aucun emplacement trouvé. Vérifie les ressources créées en jeu et les identifiants calculés.",
+            "No location found. Check runtime objects and dynamically constructed IDs.")
+    end
+    return ({
+        load=T("Vérifie le type de ressource et reteste le chargement avant de modifier le projet.",
+            "Verify the asset type and retry loading before editing."),
+        access=T("Vérifie les autorisations de l’expérience dans le Creator Hub.",
+            "Check the experience permissions in Creator Hub."),
+        missing=T("Vérifie l’identifiant et la disponibilité de la ressource.",
+            "Verify the ID and whether the asset is still available."),
+        archived=T("Vérifie si la ressource peut être restaurée ou choisis un autre ID.",
+            "Check whether you can restore this asset or use another ID."),
+        reference=T("Aucune erreur associée dans les messages analysés. Disponibilité non vérifiée.",
+            "No matching error in the scanned messages. Availability is unverified."),
+    })[row.reason]
+end
+local function header(title)
+    root:ClearAllChildren()
+    at(action(root,"‹ "..T("Retour","Back"),home),12,12,85,31)
+    at(label(root,title,17,U.ink,true),111,12,-123,31,0,0,1)
+end
+local function line(parent,str,y,h,color)
+    local l = at(label(parent,str,13,color or U.dim),16,y,-32,h,0,0,1)
+    l.TextWrapped = true
+    return l
+end
+local function showRow(r)
+    local card = at(action(list,"",function() if not busy then details(r) end end),0,0,-8,75,0,0,1)
+    card.BackgroundColor3 = U.panel
+    local tone = r.count == 0 and U.dim or (r.object and U.warning or U.red)
+    at(U.round(U.frame(card,tone)),0,9,3,-18,0,0,0,1)
+    at(label(card,r.kind.."   /   "..r.id,14,U.ink,true),13,6,-36,20,0,0,1)
+    at(label(card,r.path,13,U.dim),13,27,-25,19,0,0,1)
+    local tag = r.line and ("L"..r.line) or r.field
+    if not r.object then tag = T("Sans source","Unmatched") end
+    local count = r.count > 0 and ("  ×"..r.count) or ""
+    at(label(card,tag.."   ·   "..reasons()[r.reason]..count,12,tone,true),13,48,-24,20,0,0,1)
+    at(label(card,"›",22,U.dim),-23,5,20,20,1)
+end
+render = function()
+    for _,child in ipairs(list:GetChildren()) do
+        if not child:IsA("UIListLayout") then child:Destroy() end
+    end
+    local rows = Core.filter(data.rows,query,mode)
+    local pages = math.max(1,math.ceil(#rows/perPage))
+    page = math.clamp(page,1,pages)
+    local modes = {T("Tout","All"),T("Signalés","Flagged"),T("Sans source","Unmatched"),"Scripts"}
+    filterButton.Text = modes[mode].."  ›"
+    counter.Text = #rows..(#rows==1 and T(" résultat   ·   "," result   ·   ") or T(" résultats   ·   "," results   ·   "))..page.." / "..pages
+    stats.Text = data.total..T(" objets   ·   "," objects   ·   ")..data.linked..
+        T(" liens signalés   ·   "," flagged refs   ·   ")..data.unknown..T(" sans source"," unmatched")
+    feedback.Text = status
+    for i=(page-1)*perPage+1,math.min(page*perPage,#rows) do showRow(rows[i]) end
+    list.CanvasPosition = Vector2.zero
+    if #rows == 0 then
+        local msg = not scanned and T("Lance une analyse ou colle un message de la console.",
+            "Scan the project or paste an Output message.") or T("Aucun résultat pour cette recherche.","No results for this search.")
+        local l = at(label(list,msg,14,U.dim),0,0,-12,74,0,0,1)
+        l.TextWrapped = true
+        l.TextXAlignment = Enum.TextXAlignment.Center
+    end
+end
+home = function()
+    root:ClearAllChildren()
+    at(label(root,"BloxTrace",21,U.ink,true),13,8,145,30)
+    at(label(root,"1.1",12,U.accent,true),132,9,46,29)
+    at(action(root,fr and "EN" or "FR",function()
+        fr = not fr
+        pcall(function() plugin:SetSetting("fr",fr) end)
+        status = ""
+        home()
+    end),-59,9,46,29,1)
+    scanButton = at(action(root,busy and T("Arrêter","Stop") or T("Analyser","Scan"),function()
+        if busy then
+            generation = generation + 1
+            busy = false
+            status = T("Analyse annulée.","Scan cancelled.")
+            home()
+        else scan() end
+    end,true),12,49,-6,36,0,0,0.42)
+    at(action(root,T("Journal","Logs"),function() if not busy then logs() end end),12,49,-6,36,0.42,0,0.28)
+    at(action(root,"JSON",function() if not busy then report() end end),12,49,-24,36,0.7,0,0.3)
+    at(label(root,T("PROJET   /   RÉFÉRENCES","PROJECT   /   REFERENCES"),11,U.accent,true),13,96,-26,18,0,0,1)
+    stats = at(label(root,"",12,U.dim),13,115,-26,21,0,0,1)
+    local box = at(U.input(root,T("ID, chemin, type…","ID, path, type…")),12,143,-155,34,0,0,1)
+    box.Text = query
+    filterButton = at(action(root,"",function()
+        mode = mode%4 + 1
+        page = 1
+        render()
+    end),-136,143,124,34,1)
+    list = at(U.scroll(root),12,188,-18,-269,0,0,1,1)
+    counter = at(label(root,"",13,U.ink,true),13,-74,-118,30,0,1,1)
+    at(action(root,"‹",function() page = page - 1 render() end),-99,-74,40,30,1,1)
+    at(action(root,"›",function() page = page + 1 render() end),-53,-74,40,30,1,1)
+    feedback = line(root,"",0,36,U.dim)
+    feedback.Position = UDim2.new(0,13,1,-40)
+    box:GetPropertyChangedSignal("Text"):Connect(function()
+        query = box.Text
+        page = 1
+        render()
+    end)
+    render()
+end
+scan = function(note)
+    if busy then return end
+    generation = generation + 1
+    local token = generation
+    busy = true
+    status = T("Analyse en cours…","Scanning…")
+    home()
+    task.spawn(function()
+        local log = {}
+        local unavailable = false
+        local ok,result = pcall(function()
+            if useHistory then
+                local success,entries = pcall(function() return game:GetService("LogService"):GetLogHistory() end)
+                if success then
+                    for _,event in ipairs(entries) do
+                        if event.messageType == Enum.MessageType.MessageError or event.messageType == Enum.MessageType.MessageWarning then
+                            Core.ingest(log,event.message)
+                        end
+                    end
+                else unavailable = true end
+            end
+            Core.ingest(log,pasted)
+            return Scan.run(log,function(n)
+                if token ~= generation then return false end
+                feedback.Text = T("Analyse… ","Scanning… ")..n
+                return true
+            end)
+        end)
+        if token ~= generation then return end
+        busy = false
+        if ok and result then
+            data,scanned,page = result,true,1
+            status = (note or "")..data.scripts.." scripts  ·  "..data.skipped..T(" lectures ignorées"," skipped reads")
+            if unavailable then status = status..T("  ·  Journal inaccessible","  ·  History unavailable") end
+        else
+            status = T("Analyse interrompue. Voir la console.","Scan failed. See Output.")
+            warn("BloxTrace: "..tostring(result))
+        end
+        home()
+    end)
+end
+
+logs = function()
+    header(T("Journal Roblox","Roblox Output"))
+    local enabled = useHistory
+    local toggle
+    local function refresh()
+        toggle.Text = T("Historique Studio   /   ","Studio history   /   ")..(enabled and "ON" or "OFF")
+        toggle.TextColor3 = enabled and U.accent or U.dim
+    end
+    toggle = at(action(root,"",function() enabled = not enabled refresh() end),13,58,-26,34,0,0,1)
+    refresh()
+    line(root,T("Colle les erreurs ici. Désactive l’historique pour isoler une session ou tester la démo.",
+        "Paste errors here. Switch history off to isolate a session or test the demo."),100,52)
+    local box = at(U.input(root,"Failed to load sound rbxassetid://…",true),13,160,-26,-228,0,0,1,1)
+    box.Text = pasted
+    at(action(root,T("Effacer","Clear"),function() box.Text="" end),13,-52,94,37,0,1)
+    at(action(root,T("Appliquer et analyser","Apply & scan"),function()
+        pasted,useHistory = box.Text,enabled
+        page,query,mode = 1,"",1
+        scan()
+    end,true),115,-52,-128,37,0,1,1)
+end
+
+report = function()
+    header(T("Rapport JSON","JSON report"))
+    local rows = Core.filter(data.rows,query,mode)
+    line(root,T("Toutes les pages du filtre actif. Clique dans le texte puis Ctrl+A et Ctrl+C. Aucun code source inclus.",
+        "All pages of the current filter. Click the text, then Ctrl+A and Ctrl+C. No source code included."),53,56)
+    local payload = {version="1.1",objects=data.total,skippedReads=data.skipped,scripts=data.scripts,
+        matches=#rows, rows=Core.report(rows)}
+    local ok,json = pcall(function() return game:GetService("HttpService"):JSONEncode(payload) end)
+    if not ok then
+        line(root,T("Échec JSON. Essaie un filtre plus précis.","JSON error. Try a narrower filter."),118,48,U.red)
+        return
+    end
+    -- Split at UTF-8 boundaries so large reports are still copyable.
+    local chunks, offset = {},1
+    while offset <= #json do
+        local boundary = math.min(offset+12000,#json+1)
+        while boundary <= #json and json:byte(boundary)>=128 and json:byte(boundary)<192 do
+            boundary = boundary - 1
+        end
+        table.insert(chunks,json:sub(offset,boundary-1))
+        offset = boundary
+    end
+    local box = at(U.input(root,"",true),13,117,-26,-188,0,0,1,1)
+    local pos = 1
+    local count = at(label(root,"",13,U.accent,true),13,-55,-126,36,0,1,1)
+    local function display(n)
+        pos = math.clamp(n,1,#chunks)
+        box.Text = chunks[pos]
+        count.Text = #rows..T(" lignes  ·  Bloc "," rows  ·  Chunk ")..pos.."/"..#chunks
+    end
+    at(action(root,"‹",function() display(pos-1) end),-104,-55,42,36,1,1)
+    at(action(root,"›",function() display(pos+1) end),-55,-55,42,36,1,1)
+    display(1)
+end
+
+details = function(r)
+    header(reasons()[r.reason])
+    line(root,r.kind.."   /   "..r.id.."   ·   "..r.count.." msg",52,25,U.accent)
+    local path = r.path..(r.line and ("  ·  L"..r.line) or (r.object and ("."..r.field) or ""))
+    local location = at(U.input(root,"",true),13,82,-26,60,0,0,1)
+    location.Text = path
+    location.TextEditable = false
+    line(root,hint(r),146,62)
+    if not r.object then return end
+    local msg = line(root,"",400,60,U.warning)
+    at(action(root,r.line and T("Ouvrir la ligne","Open line") or T("Sélectionner dans Explorer","Select in Explorer"),function()
+        local ok,found = pcall(Scan.jump,r)
+        if not ok or not found then msg.Text = T("Emplacement inaccessible. Relance l’analyse.","Location unavailable. Rescan.") end
+    end),13,215,-26,36,0,0,1)
+    if not r.editable or run:IsRunning() then
+        line(root,r.line and T("Correspondance textuelle possible, y compris dans un commentaire. Vérifie le code manuellement.",
+            "Possible text match, including comments. Review the code manually.") or
+            T("Lecture seule. Modification réservée aux propriétés compatibles en mode édition.",
+            "Read-only. Only supported properties can be changed in edit mode."),266,82)
+        return
+    end
+    line(root,T("REMPLACER CETTE PROPRIÉTÉ","REPLACE THIS PROPERTY"),259,26,U.accent)
+    local box = at(U.input(root,T("Nouvel ID numérique","New numeric ID")),13,290,-26,36,0,0,1)
+    local staged
+    local apply
+    local preview = T("Prévisualiser","Preview")
+    apply = at(action(root,preview,function()
+        local id = Core.id(box.Text)
+        if not id or id == r.id then
+            msg.Text = T("Saisis un autre ID numérique positif.","Enter a different positive numeric ID.")
+            return
+        end
+        if id ~= staged then
+            staged = id
+            apply.Text = T("Confirmer le remplacement","Confirm replacement")
+            msg.Text = r.id.."  →  "..id..T("\nVérifie les droits. Ctrl+Z pour annuler.","\nCheck access. Undo with Ctrl+Z.")
+            return
+        end
+        if run:IsRunning() then return end
+        staged = nil
+        apply.Text = preview
+        local ok,changed,reason = pcall(Core.change,r,id,history,Enum.FinishRecordingOperation,game)
+        if ok and changed then
+            query,mode = id,1
+            scan(T("Modifié · Ctrl+Z  /  ","Updated · Ctrl+Z  /  "))
+        elseif reason == "stale" then
+            msg.Text = T("Objet modifié depuis l’analyse. Relance-la.","Object changed since scan. Rescan first.")
+        else
+            msg.Text = T("Édition indisponible. Vérifie la propriété et l’historique.","Edit unavailable. Check the property and undo history.")
+        end
+    end,true),13,342,-26,38,0,0,1)
+    box:GetPropertyChangedSignal("Text"):Connect(function()
+        staged = nil
+        apply.Text = preview
+        msg.Text = ""
+    end)
+end
+
+button.Click:Connect(function() widget.Enabled = not widget.Enabled end)
+widget:GetPropertyChangedSignal("Enabled"):Connect(function()
+    button:SetActive(widget.Enabled)
+end)
+plugin.Unloading:Connect(function() generation = generation + 1 end)
+button:SetActive(widget.Enabled)
+home()
+]]></string>
+    </Properties>
+    <Item class="ModuleScript" referent="1">
+      <Properties>
+        <string name="Name">Core</string>
+        <string name="Source"><![CDATA[-- Pure logic. Keep asset IDs as strings, including those beyond double precision.
+local Core = {}
+
+function Core.id(value)
+    local s = tostring(value):match("^%s*(%d+)%s*$")
+    if s and #s <= 20 and not s:match("^0") then return s end
+end
+
+function Core.ids(text, emit)
+    local lower = string.lower(text)
+    for id in lower:gmatch("rbxassetid://(%d+)") do emit(id) end
+    for id in lower:gmatch("[?&]id=(%d+)") do emit(id) end
+    for id in lower:gmatch("roblox%.com/library/(%d+)") do emit(id) end
+    for id in lower:gmatch("roblox%.com/store/asset/(%d+)") do emit(id) end
+end
+
+local function classify(s)
+    if s:find("archiv") then return "archived" end
+    if s:find("permission") or s:find("authorized") or s:find("autorisé")
+        or s:find("403") or s:find("access denied") or s:find("not trusted") then
+        return "access"
+    end
+    if s:find("not found") or s:find("404") or s:find("introuvable") then return "missing" end
+    if s:find("failed") or s:find("unable to load") or s:find("could not load")
+        or s:find("error") or s:find("échec") or s:find("erreur") then return "load" end
+end
+
+function Core.ingest(log, message)
+    for line in message:gmatch("[^\r\n]+") do
+        local s = line:lower()
+        local seen = {}
+        local function add(raw)
+            local id = Core.id(raw)
+            if not id or seen[id] then return end
+            seen[id] = true
+            -- Do not let digits in the ID trigger an HTTP status diagnosis.
+            local clean = s:gsub("rbxassetid://%d+", "resource"):gsub("[?&]id=%d+", "")
+                :gsub("asset%s*id%s*[:=]?%s*%d+", "asset"):gsub("asset%s+%d+", "asset")
+                :gsub("roblox%.com/library/%d+", ""):gsub("roblox%.com/store/asset/%d+", "")
+                :gsub("%d%d%d%d+", "")
+            local reason = classify(clean)
+            if not reason then return end
+            local item = log[id] or {count=0}
+            item.count = item.count + 1
+            if reason ~= "load" or not item.reason then item.reason = reason end
+            log[id] = item
+        end
+        Core.ids(s, add)
+        for id in s:gmatch("asset%s*id%s*[:=]?%s*(%d+)") do add(id) end
+        for id in s:gmatch("asset%s+(%d+)") do add(id) end
+    end
+end
+
+function Core.source(text, log, emit)
+    local lineNo = 0
+    for line in (text .. "\n"):gmatch("(.-)\n") do
+        lineNo = lineNo + 1
+        local seen = {}
+        local function add(id)
+            if Core.id(id) and not seen[id] then
+                seen[id] = true
+                emit(id, lineNo)
+            end
+        end
+        Core.ids(line, add)
+        for id in line:gmatch("%f[%w_](%d+)%f[^%w_]") do
+            if log[id] then add(id) end
+        end
+    end
+end
+
+function Core.join(rows, log)
+    local linked, flagged, unknown = {}, 0, 0
+    for _,r in ipairs(rows) do
+        local e = log[r.id]
+        r.reason, r.count = e and e.reason or "reference", e and e.count or 0
+        if e then flagged = flagged + 1 end
+        linked[r.id] = true
+    end
+    for id,e in pairs(log) do
+        if not linked[id] then
+            unknown = unknown + 1
+            table.insert(rows,{id=id, reason=e.reason, count=e.count,
+                path="Output", kind="Log", field=""})
+        end
+    end
+    table.sort(rows, function(a,b)
+        if a.count ~= b.count then return a.count > b.count end
+        if a.id ~= b.id then return a.id < b.id end
+        if a.path ~= b.path then return a.path < b.path end
+        if a.field ~= b.field then return a.field < b.field end
+        return (a.line or 0) < (b.line or 0)
+    end)
+    return flagged, unknown
+end
+
+function Core.filter(rows, query, mode)
+    local out = {}
+    local q = query:lower()
+    for _,r in ipairs(rows) do
+        local keep = mode == 1 or (mode == 2 and r.count > 0) or
+            (mode == 3 and not r.object) or (mode == 4 and r.line)
+        if keep and (q == "" or table.concat({r.id,r.path,r.field,r.kind,r.reason}," "):lower():find(q,1,true)) then
+            table.insert(out,r)
+        end
+    end
+    return out
+end
+
+function Core.report(rows)
+    local result = {}
+    for _,r in ipairs(rows) do
+        table.insert(result, {id=r.id, path=r.path, property=r.field, kind=r.kind,
+            line=r.line, signal=r.reason, messages=r.count})
+    end
+    return result
+end
+
+function Core.change(row, input, history, finish, root)
+    local id = Core.id(input)
+    if not id or id == row.id or not row.editable then return false,"invalid" end
+    local obj = row.object
+    if not obj:IsDescendantOf(root) or obj:GetFullName() ~= row.path
+        or obj[row.field] ~= row.original then return false,"stale" end
+    local rec = history:TryBeginRecording("BloxTraceReplace","BloxTrace • Replace asset")
+    if not rec then return false,"busy" end
+    local ok = pcall(function() obj[row.field] = "rbxassetid://" .. id end)
+    history:FinishRecording(rec, ok and finish.Commit or finish.Cancel)
+    if not ok then return false,"locked" end
+    return true,"done"
+end
+
+return Core
+]]></string>
+      </Properties>
+    </Item>
+    <Item class="ModuleScript" referent="2">
+      <Properties>
+        <string name="Name">Scan</string>
+        <string name="Source"><![CDATA[local Core = require(script.Parent.Core)
+local editor = game:GetService("ScriptEditorService")
+local Scan = {}
+local services = {
+    "Workspace","Lighting","SoundService","ReplicatedFirst","ReplicatedStorage",
+    "ServerStorage","ServerScriptService","StarterGui","StarterPack","StarterPlayer",
+    "Teams","MaterialService","TextChatService"
+}
+
+-- Only allow replacement of simple, literal content properties.
+local fields = {
+    Sound={"SoundId"}, Animation={"AnimationId"}, AudioPlayer={"AssetId"},
+    ImageButton={"Image","HoverImage","PressedImage"}, ImageLabel={"Image"},
+    Decal={"Texture"}, Texture={"Texture"}, ParticleEmitter={"Texture"},
+    Beam={"Texture"}, Trail={"Texture"}, VideoFrame={"Video"},
+    MeshPart={"MeshId","TextureID"}, SpecialMesh={"MeshId","TextureId"},
+    Shirt={"ShirtTemplate"}, Pants={"PantsTemplate"}, ShirtGraphic={"Graphic"},
+    CharacterMesh={"MeshId","BaseTextureId","OverlayTextureId"},
+    SurfaceAppearance={"ColorMap","MetalnessMap","NormalMap","RoughnessMap"},
+    MaterialVariant={"ColorMap","MetalnessMap","NormalMap","RoughnessMap"},
+    Sky={"SkyboxBk","SkyboxDn","SkyboxFt","SkyboxLf","SkyboxRt","SkyboxUp","SunTextureId","MoonTextureId"},
+    ScrollingFrame={"TopImage","MidImage","BottomImage"},
+    Tool={"TextureId"}, ClickDetector={"CursorIcon"},
+}
+local scripts = {Script=true, LocalScript=true, ModuleScript=true}
+
+function Scan.run(log, progress)
+    local result = {rows={}, total=0, skipped=0, scripts=0}
+    local function inspect(obj)
+        local class = obj.ClassName
+        if scripts[class] then
+            local ok, source = pcall(editor.GetEditorSource,editor,obj)
+            if not ok then ok, source = pcall(function() return obj.Source end) end
+            if not ok or type(source) ~= "string" then
+                result.skipped = result.skipped + 1
+                return
+            end
+            result.scripts = result.scripts + 1
+            local path = obj:GetFullName()
+            Core.source(source, log, function(id,line)
+                table.insert(result.rows,{object=obj,id=id,field="Source",path=path,kind=class,line=line})
+            end)
+        elseif fields[class] then
+            for _,key in ipairs(fields[class]) do
+                local ok,v = pcall(function() return obj[key] end)
+                if not ok then
+                    result.skipped = result.skipped + 1
+                elseif v and v ~= "" then
+                    local s = tostring(v)
+                    local seen = {}
+                    local function add(id)
+                        if seen[id] or not Core.id(id) then return end
+                        seen[id] = true
+                        local editable = type(v)=="string" and s=="rbxassetid://"..id
+                            and not (class=="MeshPart" and key=="MeshId")
+                        table.insert(result.rows,{object=obj,id=id,field=key,path=obj:GetFullName(),
+                            kind=class,editable=editable,original=v})
+                    end
+                    if Core.id(s) then add(Core.id(s)) else Core.ids(s,add) end
+                end
+            end
+        end
+    end
+    local last = os.clock()
+    for _,name in ipairs(services) do
+        local service = game:FindFirstChildOfClass(name)
+        if service then
+            for _,obj in ipairs(service:GetDescendants()) do
+                result.total = result.total + 1
+                if not pcall(inspect,obj) then result.skipped = result.skipped + 1 end
+                if os.clock() - last > 0.012 then
+                    if not progress(result.total) then return nil end
+                    task.wait()
+                    last = os.clock()
+                end
+            end
+        end
+    end
+    result.linked,result.unknown = Core.join(result.rows,log)
+    return result
+end
+
+function Scan.jump(row)
+    if not row.object or not row.object:IsDescendantOf(game) then return false end
+    game:GetService("Selection"):Set({row.object})
+    if row.line then
+        if not editor:OpenScriptDocumentAsync(row.object) then return false end
+        local doc = editor:FindScriptDocument(row.object)
+        if not doc then return false end
+        return doc:RequestSetSelectionAsync(row.line,1)
+    end
+    return true
+end
+return Scan
+]]></string>
+      </Properties>
+    </Item>
+    <Item class="ModuleScript" referent="3">
+      <Properties>
+        <string name="Name">UI</string>
+        <string name="Source"><![CDATA[local UI = {}
+local rgb = Color3.fromRGB
+UI.bg = rgb(15,19,28)
+UI.panel = rgb(26,33,46)
+UI.button = rgb(41,52,71)
+UI.ink = rgb(237,242,252)
+UI.dim = rgb(164,179,202)
+UI.accent = rgb(95,235,201)
+UI.warning = rgb(255,191,102)
+UI.red = rgb(255,139,145)
+
+function UI.make(parent, class, props)
+    local obj = Instance.new(class)
+    for k,v in pairs(props) do obj[k] = v end
+    obj.Parent = parent
+    return obj
+end
+function UI.round(obj)
+    UI.make(obj,"UICorner",{CornerRadius=UDim.new(0,7)})
+    return obj
+end
+function UI.place(obj,x,y,w,h,scaleX,scaleY,scaleW,scaleH)
+    obj.Position = UDim2.new(scaleX or 0,x,scaleY or 0,y)
+    obj.Size = UDim2.new(scaleW or 0,w,scaleH or 0,h)
+    return obj
+end
+function UI.frame(parent,color)
+    return UI.make(parent,"Frame",{BackgroundColor3=color,BorderSizePixel=0})
+end
+function UI.label(parent,text,size,color,bold)
+    return UI.make(parent,"TextLabel",{
+        BackgroundTransparency=1, Text=text,TextColor3=color or UI.ink,
+        Font=bold and Enum.Font.GothamBold or Enum.Font.Gotham,
+        TextXAlignment=Enum.TextXAlignment.Left,TextSize=size or 13,
+        TextTruncate=Enum.TextTruncate.AtEnd,
+    })
+end
+function UI.action(parent,text,callback,highlight)
+    local b = UI.round(UI.make(parent,"TextButton",{
+        BackgroundColor3=highlight and UI.accent or UI.button, Text=text,
+        TextColor3=highlight and UI.bg or UI.ink, Font=Enum.Font.GothamBold,
+        TextSize=13, BorderSizePixel=0, TextTruncate=Enum.TextTruncate.AtEnd,
+    }))
+    b.Activated:Connect(callback)
+    return b
+end
+function UI.input(parent,hint,multi)
+    local box = UI.round(UI.make(parent,"TextBox",{
+        Text="", PlaceholderText=hint, PlaceholderColor3=UI.dim, TextColor3=UI.ink,
+        TextXAlignment=Enum.TextXAlignment.Left,
+        TextYAlignment=multi and Enum.TextYAlignment.Top or Enum.TextYAlignment.Center,
+        Font=Enum.Font.Code, TextSize=14, ClearTextOnFocus=false, MultiLine=multi or false,
+        BackgroundColor3=UI.panel, BorderSizePixel=0, TextWrapped=multi or false,
+        ClipsDescendants=true,
+    }))
+    UI.make(box,"UIPadding",{PaddingLeft=UDim.new(0,10),PaddingRight=UDim.new(0,10),
+        PaddingTop=UDim.new(0,multi and 9 or 0)})
+    return box
+end
+function UI.scroll(parent)
+    local area = UI.make(parent,"ScrollingFrame",{
+        CanvasSize=UDim2.new(),AutomaticCanvasSize=Enum.AutomaticSize.Y,
+        ScrollingDirection=Enum.ScrollingDirection.Y, BackgroundTransparency=1,
+        BorderSizePixel=0, ScrollBarThickness=4,ScrollBarImageColor3=UI.dim,
+    })
+    UI.make(area,"UIListLayout",{Padding=UDim.new(0,6),SortOrder=Enum.SortOrder.LayoutOrder})
+    return area
+end
+return UI
+]]></string>
+      </Properties>
+    </Item>
+  </Item>
+</roblox>
